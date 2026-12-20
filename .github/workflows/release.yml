@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - run: go test ./...
+      - name: Build cross-platform archives
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VER="${TAG#v}"
+          mkdir -p dist
+          for target in darwin/arm64 darwin/amd64 linux/arm64 linux/amd64 windows/amd64 windows/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            BIN="mt"
+            [ "$GOOS" = "windows" ] && BIN="mt.exe"
+            OUT="dist/${GOOS}_${GOARCH}"
+            mkdir -p "$OUT"
+            GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 go build -ldflags "-s -w -X main.version=${TAG}" -o "${OUT}/${BIN}" ./cmd/mt
+            if [ "$GOOS" = "windows" ]; then
+              (cd "$OUT" && zip -q "../mt_${VER}_${GOOS}_${GOARCH}.zip" "$BIN")
+            else
+              tar -czf "dist/mt_${VER}_${GOOS}_${GOARCH}.tar.gz" -C "$OUT" "$BIN"
+            fi
+            rm -rf "$OUT"
+          done
+          (cd dist && sha256sum mt_* > checksums.txt)
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
