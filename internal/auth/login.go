@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -36,6 +37,7 @@ type tokenResponse struct {
 	Models     []config.Model `json:"models"`
 	ExpiresAt  string         `json:"expires_at"`
 	Error      string         `json:"error"`
+	Code       string         `json:"code"`
 }
 
 type StatusResponse struct {
@@ -158,7 +160,9 @@ func Login(ctx context.Context, opts LoginOptions) (*config.Credentials, error) 
 		fmt.Fprintf(os.Stderr, "Opening browser to sign in to MobyTok...\nIf it didn't open, visit:\n  %s\n\nWaiting for approval...\n", authURL.String())
 	} else {
 		fmt.Fprintf(os.Stderr, "Open this URL in your browser to sign in to MobyTok:\n  %s\n\nAfter approving, if you are on a remote machine, paste the full callback URL (or code) below:\n", authURL.String())
-		go readManualCallback(codeCh, pkce.State)
+		readCtx, stopRead := context.WithCancel(ctx)
+		defer stopRead()
+		go readManualCallback(readCtx, codeCh, pkce.State, os.Stdin, os.Stderr)
 	}
 
 	timer := time.NewTimer(timeout)
@@ -185,32 +189,96 @@ func Login(ctx context.Context, opts LoginOptions) (*config.Credentials, error) 
 	return creds, nil
 }
 
-func readManualCallback(codeCh chan<- string, expectedState string) {
-	scanner := bufio.NewScanner(os.Stdin)
-	if !scanner.Scan() {
-		return
+// ANSI escape sequences, including the bracketed-paste markers (ESC[200~ ... ESC[201~)
+// that many terminals wrap around pasted text.
+var ansiSequenceRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+
+// Authorization codes are 32 random bytes in base64url (43 chars). Runs shorter
+// than the minimum are treated as truncated pastes and rejected, so the caller
+// can ask for a re-paste instead of sending garbage to the server.
+const minCodeLen, maxCodeLen = 43, 200
+
+var codeParamRE = regexp.MustCompile(`[?&]code=([A-Za-z0-9_-]+)`)
+var stateParamRE = regexp.MustCompile(`[?&]state=([A-Za-z0-9_-]+)`)
+var standaloneCodeRE = regexp.MustCompile(`[A-Za-z0-9_-]{43,200}`)
+
+const maxPastedLines = 8
+
+// sanitizePaste strips ANSI/bracketed-paste escape sequences from a line of input.
+func sanitizePaste(line string) string {
+	return strings.TrimSpace(ansiSequenceRE.ReplaceAllString(line, ""))
+}
+
+// extractAuthorizationCode pulls the PKCE code out of pasted text. It accepts a
+// full callback URL (with or without a matching state) or a bare code token.
+// Partial or truncated tokens are rejected so the caller can ask for a re-paste
+// instead of sending garbage to the server.
+func extractAuthorizationCode(text, expectedState string) (code string, stateMismatch bool) {
+	if m := codeParamRE.FindStringSubmatch(text); m != nil && len(m[1]) >= minCodeLen && len(m[1]) <= maxCodeLen {
+		code = m[1]
+		if st := stateParamRE.FindStringSubmatch(text); st != nil && st[1] != expectedState {
+			return "", true
+		}
+		return code, false
 	}
-	input := strings.TrimSpace(scanner.Text())
-	if input == "" {
-		return
+	// An authorize URL (carries code_challenge) or a malformed code= parameter is
+	// not a callback URL; never salvage a bare token from it. The PKCE challenge
+	// is the same length as a real code and would otherwise be extracted by mistake.
+	if strings.Contains(text, "code_challenge=") || strings.Contains(text, "code=") {
+		return "", false
 	}
-	if strings.HasPrefix(input, "http://") || strings.HasPrefix(input, "https://") {
-		if u, err := url.Parse(input); err == nil {
-			if st := u.Query().Get("state"); st != "" && st != expectedState {
-				return
+	if m := standaloneCodeRE.FindString(text); m != "" {
+		return m, false
+	}
+	return "", false
+}
+
+// readManualCallback reads pasted input until it yields a usable authorization
+// code. It tolerates terminal escape sequences, line-wrapped URLs and repeated
+// attempts, and reports what went wrong instead of failing silently.
+func readManualCallback(ctx context.Context, codeCh chan<- string, expectedState string, stdin io.Reader, out io.Writer) {
+	scanner := bufio.NewScanner(stdin)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	var recent []string
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		if !scanner.Scan() {
+			return
+		}
+		line := sanitizePaste(scanner.Text())
+		if line == "" {
+			continue
+		}
+		recent = append(recent, line)
+		if len(recent) > maxPastedLines {
+			recent = recent[len(recent)-maxPastedLines:]
+		}
+		// Try the newest line first, then the accumulation of recent lines so a
+		// URL wrapped across pasted lines is stitched back together.
+		mismatch := false
+		for _, candidate := range []string{line, strings.Join(recent, "")} {
+			code, stateMismatch := extractAuthorizationCode(candidate, expectedState)
+			if stateMismatch {
+				mismatch = true
+				break
 			}
-			if c := u.Query().Get("code"); c != "" {
+			if code != "" {
 				select {
-				case codeCh <- c:
+				case codeCh <- code:
 				default:
 				}
 				return
 			}
 		}
-	}
-	select {
-	case codeCh <- input:
-	default:
+		if mismatch {
+			fmt.Fprintln(out, "That callback URL belongs to a different login attempt. Paste the URL shown by the current 'mt login' run.")
+			continue
+		}
+		fmt.Fprintln(out, "Could not read an authorization code from that input. Paste the full callback URL (or the code) from your browser.")
 	}
 }
 
@@ -241,6 +309,9 @@ func ExchangeCode(ctx context.Context, base, code, verifier, device string) (*co
 	}
 	if resp.StatusCode >= 300 {
 		if tr.Error != "" {
+			if tr.Code == "invalid_code" {
+				return nil, fmt.Errorf("%w. Authorization codes are single-use and expire 5 minutes after approval; re-run 'mt login' to get a fresh one.", errors.New(tr.Error))
+			}
 			return nil, errors.New(tr.Error)
 		}
 		return nil, fmt.Errorf("token exchange failed (%d)", resp.StatusCode)
